@@ -1,0 +1,15 @@
+[package]
+name = "elgato-virtualcam"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Linux desktop controller for Elgato Facecam and v4l2loopback"
+repository = "https://github.com/jonathanbae1/elgato-facecam-linux"
+
+[dependencies]
+anyhow = "1"
+ksni = { version = "0.3", features = ["blocking"] }
+nix = { version = "0.32", features = ["signal", "process", "ioctl"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,88 @@
+namespace facecam
+
+const FRAME: u64 = 640 * 360 * 4
+const WIDTH: f32 = 1240.0
+const HEIGHT: f32 = 680.0
+
+fn receive(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut s: State, mut sh: ui.Window) -> bool needs { std.sys.Net, ui.WindowHost, std.sys.Clock } {
+    while buf.len() < FRAME {
+        let left = FRAME - buf.len()
+        let n = std.sys.Net.recv_upto(fd, mut buf, left) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { return false }
+            std.sys.IoError { .. } => { s.error = "Preview connection lost."; s.preview = false; return true }
+        }
+        if n == 0 { s.error = "Preview unavailable. Check the camera and retry."; s.preview = false; return true }
+    }
+    s.image = sh.replace_image(s.image, buf.view_of(), 640, 360)
+    buf.clear()
+    s.last_frame = std.sys.Clock.now()
+    if s.image.is_none() { s.error = "Cannot display camera frames."; s.preview = false }
+    true
+}
+
+fn turn(mut sh: ui.Window, mut w: ui.Scene<Msg>, mut s: State, mut ev: [ui.engine.HostEvent]) -> bool needs { ui.WindowHost, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if s.pending is .Some(msg) && (s.changed == 0 || now - s.changed >= 60000000) {
+        s.pending = .None
+        commit_change(mut s, msg)
+        s.changed = std.sys.Clock.now()
+        w.invalidate()
+    }
+    let kind = w.step_host_with(s, mut sh, draw)
+    if !(kind is .Idle) || sh.has_pending_submit() {
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+    let delay = if s.preview || s.pending.is_some() { 12u64 } else { 100u64 }
+    sh.poll_inputs_with(delay, mut ev, mut w, mut s, ui.OutlineText {}, draw, on)
+}
+
+fn preview(mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, mut events: [ui.engine.HostEvent]) -> bool needs { std.sys.Unix, std.sys.Net, ui.WindowHost, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(s.socket)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.send(fd, "p")?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.with_capacity(FRAME)
+    s.last_frame = std.sys.Clock.now()
+    while s.preview {
+        if receive(fd, mut buf, mut s, mut sh) { w.invalidate() }
+        if std.sys.Clock.now() - s.last_frame > 8000000000 {
+            s.error = "No camera frames. Check the device and try again."
+            s.preview = false
+        }
+        if !turn(mut sh, mut w, mut s, mut events) { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "$home/.config/elgato-virtualcam"
+        let s = State { tool: "$home/.local/bin/elgato-virtualcam", socket: "$runtime/elgato-virtualcam/control.sock" }
+        let sh = ui.Window.open(WIDTH, HEIGHT, "Elgato Facecam", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the Blood window. Check Vulkan and wgpu-native."); return 2 }
+        defer sh.close()
+        // Tall enough for every control without scrolling.
+        let _ = sh.set_min_size(980.0, 664.0)
+        // A missing family falls back to Fontconfig's own choice.
+        let _ = sh.font(ui.FACE_USER, "Geist", 0u8)
+        let _ = sh.font(ui.FACE_USER + 1u8, "Geist", 2u8)
+        let w = ui.Scene.new<Msg>(WIDTH, HEIGHT)
+        let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        refresh(mut s)
+        loop {
+            let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
+            if s.preview {
+                let open = preview(mut s, mut sh, mut w, mut into) catch {
+                    std.sys.IoError { .. } => { s.error = "Cannot connect to VirtualCam. Open the tray and retry."; true }
+                }
+                if !s.image.is_none() { sh.release_image(s.image); s.image = ui.ImageId.none() }
+                s.preview = false
+                w.invalidate()
+                if !open { break }
+            } else if !turn(mut sh, mut w, mut s, mut into) { break }
+        }
+        if s.pending is .Some(msg) { commit_change(mut s, msg) }
+        0u8
+    }
+}

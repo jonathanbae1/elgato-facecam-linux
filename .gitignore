@@ -1,0 +1,13 @@
+/target/
+/panel/.blood/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.log
+logs/
+.DS_Store
+Thumbs.db
+config.json.local
+*.backup

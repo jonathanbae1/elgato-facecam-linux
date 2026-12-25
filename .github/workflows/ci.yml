@@ -1,0 +1,17 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Check desktop entry without a camera or display
+        run: |
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config"
+          target/release/elgato-virtualcam --install-autostart
+          grep -F "Exec=\"$PWD/target/release/elgato-virtualcam\"" "$XDG_CONFIG_HOME/autostart/elgato-virtualcam.desktop"

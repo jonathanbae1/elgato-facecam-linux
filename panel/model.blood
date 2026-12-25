@@ -1,0 +1,152 @@
+namespace facecam
+
+@derive(Copy, Eq)
+enum Msg {
+    Preview
+    Mirror(bool)
+    Refresh
+    Set(u64, i64)
+    ResetFraming
+    ResetImage
+    Mode(u64)
+}
+
+const NAMES: [str; 14] = [
+    "zoom_absolute", "pan_absolute", "tilt_absolute", "brightness", "contrast", "saturation", "sharpness",
+    "white_balance_automatic", "white_balance_temperature", "auto_exposure", "exposure_time_absolute", "gain",
+    "backlight_compensation", "power_line_frequency",
+]
+const LABELS: [str; 14] = [
+    "Zoom", "Pan", "Tilt", "Brightness", "Contrast", "Saturation", "Sharpness", "White balance",
+    "Temperature", "Exposure", "Shutter", "Gain", "Backlight fix", "Anti-flicker",
+]
+const TEMPERATURE: u64 = 8
+
+@derive(Copy)
+struct Control {
+    min: i64 = 0
+    max: i64 = 0
+    step: i64 = 1
+    base: i64 = 0
+    value: i64 = 0
+    active: bool = false
+    present: bool = false
+}
+struct Mode { size: str, fps: str }
+struct State {
+    tool: str
+    socket: str
+    controls: Vec<Control> = Vec.filled<Control>(14, Control {})
+    choices: Vec<Mode> = []
+    size: str = ""
+    fps: str = ""
+    preview: bool = false
+    mirror: bool = false
+    image: ui.ImageId = ui.ImageId.none()
+    error: str = ""
+    pending: Option<Msg> = .None
+    changed: u64 = 0
+    last_frame: u64 = 0
+}
+
+fn parse(mut s: State, text: str) -> bool fails { std.Malformed, std.Overflow } {
+    let choices: Vec<Mode> = []
+    let controls = Vec.filled<Control>(14, Control {})
+    let found = false
+    for line in text.lines() {
+        let f = line.split(" ")
+        if f.len() == 3 && f[0] == "mode" {
+            s.size = f[1].clone()
+            s.fps = f[2].clone()
+            found = true
+        } else if f.len() == 2 && f[0] == "mirror" {
+            s.mirror = f[1] == "1"
+        } else if f.len() == 3 && f[0] == "choice" {
+            choices.push(Mode { size: f[1].clone(), fps: f[2].clone() })
+        } else if f.len() == 8 && f[0] == "ctrl" {
+            for i in 0..14u64 {
+                if f[1] == NAMES[i] {
+                    let lo = std.num.parse_i64(f[2])?
+                    let hi = std.num.parse_i64(f[3])?
+                    let step = std.num.parse_i64(f[4])?
+                    let base = std.num.parse_i64(f[5])?
+                    let value = std.num.parse_i64(f[6])?
+                    controls[i] = Control { min: lo, max: hi, step, base, value, active: f[7] == "1", present: true }
+                }
+            }
+        }
+    }
+    if !found || choices.is_empty() { return false }
+    s.choices = move choices
+    s.controls = move controls
+    true
+}
+
+fn command(mut s: State, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(s.tool)
+    cmd.args = move args
+    cmd.timeout_ns = 8000000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let reason = output.stderr.trim()
+            s.error = reason.strip_prefix("Error: ") ?? reason
+            return false
+        }
+        std.sys.IoError { .. } => { s.error = "Camera controller unavailable. Check the installation."; return false }
+    }
+    if cmd.args[0] == "--set-mode" || cmd.args[0] == "--mirror" { return true }
+    if !(parse(mut s, out.stdout) ?? false) { s.error = "Could not read camera settings."; return false }
+    true
+}
+
+fn refresh(mut s: State) needs { std.sys.Process } {
+    s.error = ""
+    let _ = command(mut s, ["--panel-state"])
+}
+
+fn commit_change(mut s: State, msg: Msg) needs { std.sys.Process, std.sys.Stdio } {
+    s.error = ""
+    let ok = match msg {
+        .Set(i, value) => command(mut s, ["--adjust", NAMES[i].clone(), "$value"])
+        .ResetFraming => command(mut s, ["--adjust", "frame", "reset"])
+        .ResetImage => {
+            let done = true
+            for i in 3u64..7u64 {
+                let c = s.controls[i]
+                if done && c.present && c.value != c.base { done = command(mut s, ["--adjust", NAMES[i].clone(), "${c.base}"]) }
+            }
+            done
+        }
+        .Mirror(enabled) => {
+            let result = command(mut s, ["--mirror", if enabled { "on" } else { "off" }])
+            if result { s.mirror = enabled }
+            result
+        }
+        .Mode(i) => {
+            let size = s.choices[i].size.clone()
+            let fps = s.choices[i].fps.clone()
+            let result = command(mut s, ["--set-mode", move size, move fps])
+            if result { refresh(mut s) }
+            result
+        }
+        .Refresh => { refresh(mut s); true }
+        _ => true
+    }
+    if !ok {
+        std.sys.Stdio.eprintln(s.error)
+        if command(mut s, ["--panel-state"]) { s.error = "The camera didn't accept that change. Try again, or reconnect the camera." }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Preview => { s.preview = !s.preview; s.error = "" }
+        .Set(i, value) => {
+            s.controls[i].value = value
+            if i == 7 || i == 9 || i == 12 || i == 13 { s.changed = 0 }
+            s.pending = .Some(msg)
+        }
+        _ => { s.pending = .Some(msg); s.changed = 0 }
+    }
+    move cmds
+}

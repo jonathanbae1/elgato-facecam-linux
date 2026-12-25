@@ -1,0 +1,390 @@
+namespace facecam
+
+// Neutral greys: a tinted surround would bias how the picture's colour is judged.
+const STAGE: u32 = 0x1b1b1b
+const PANEL: u32 = 0x242424
+const WELL: u32 = 0x161616
+const LINE: u32 = 0x363636
+const RAISED: u32 = 0x353535
+const LIFTED: u32 = 0x4b4b4b
+const TRACK: u32 = 0x4a4a4a
+const INK: u32 = 0xf2f2f2
+const BODY: u32 = 0xd4d4d4
+const MUTED: u32 = 0xa3a3a3
+const TALLY: u32 = 0xff453a
+
+const PAD: f32 = 24.0
+const INSPECTOR: f32 = 392.0
+const LABEL_W: f32 = 92.0
+const VALUE_W: f32 = 60.0
+const SLIDER_W: f32 = 168.0
+const THUMB: f32 = 14.0
+
+@derive(Copy)
+enum Glyph { Mirror, Refresh, Play, Stop }
+
+fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color, 1.0) }
+fn type_style(mut v: ui.View<Msg>, size: f32, color: u32, bold: bool) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, if bold { ui.FACE_USER + 1u8 } else { ui.FACE_USER }) })
+}
+
+/// Stroked edges carry the antialiasing; canvas fills have none.
+fn triangle(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, p: ui.canvas.Pt, st: ui.canvas.StrokeStyle, filled: bool) {
+    if filled { c.tri_solid(a, b, p, st.ink, 0u32) }
+    c.line(a, b, st)
+    c.line(b, p, st)
+    c.line(p, a, st)
+}
+
+fn glyph(mut v: ui.View<Msg>, kind: Glyph, color: u32) {
+    v.canvas("glyph", ui.Size { w: 16.0, h: 16.0 }) { mut c, _ =>
+        let ink = rgb(color)
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+        match kind {
+            .Mirror => {
+                c.line(ui.canvas.Pt.new(8.0, 1.5), ui.canvas.Pt.new(8.0, 14.5), st)
+                triangle(mut c, ui.canvas.Pt.new(5.0, 4.2), ui.canvas.Pt.new(5.0, 11.8), ui.canvas.Pt.new(1.2, 11.8), st, true)
+                triangle(mut c, ui.canvas.Pt.new(11.0, 4.2), ui.canvas.Pt.new(11.0, 11.8), ui.canvas.Pt.new(14.8, 11.8), st, false)
+            }
+            .Refresh => {
+                c.arc(ui.canvas.Pt.new(8.0, 8.0), 5.6, 0.35, 5.5, st)
+                c.line(ui.canvas.Pt.new(12.3, 1.6), ui.canvas.Pt.new(12.3, 4.6), st)
+                c.line(ui.canvas.Pt.new(12.3, 4.6), ui.canvas.Pt.new(9.3, 4.6), st)
+            }
+            .Play => triangle(mut c, ui.canvas.Pt.new(4.8, 3.2), ui.canvas.Pt.new(4.8, 12.8), ui.canvas.Pt.new(12.8, 8.0), st, true)
+            .Stop => c.line(ui.canvas.Pt.new(4.0, 8.0), ui.canvas.Pt.new(12.0, 8.0), ui.canvas.StrokeStyle { width: 8.0, ink })
+        }
+    }
+    v.decorative()
+}
+
+@derive(Copy, Eq)
+enum Tone { Plain, On, Primary }
+
+fn action(mut v: ui.View<Msg>, key: str, icon: Glyph, text: str, tone: Tone, msg: Msg) {
+    let (fill, hover, press) = match tone {
+        .Plain => (RAISED, 0x404040u32, 0x2c2c2cu32)
+        .On => (BODY, 0xe2e2e2u32, 0xbdbdbdu32)
+        .Primary => (0xedededu32, 0xffffffu32, 0xcfcfcfu32)
+    }
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(fill)), hover_bg: .Some(rgb(hover)), pressed_bg: .Some(rgb(press))
+        border: .Some(rgb(fill)), pressed_border: .Some(rgb(if tone == .Plain { INK } else { 0x6a6a6a })), border_w: 1.5
+        radius: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0 }
+    })
+    let ink = if tone == .Plain { INK } else { STAGE }
+    v.row(key, ui.Box { style, w: .Hug, h: .Fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe(if tone == .On { ui.CHECKED } else { 0u8 }, "")
+        glyph(mut v, icon, ink)
+        v.text("title", text, type_style(mut v, 13.0, ink, true))
+    }
+}
+
+fn segments(mut v: ui.View<Msg>, key: str, w: ui.Sizing, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(rgb(WELL)), radius: 8.0, pad: ui.Insets.all(3.0) })
+    v.row(key, ui.Box { style, w, h: .Fixed(30.0), gap: 2.0, align: .Center }, body)
+}
+
+fn segment(mut v: ui.View<Msg>, key: str, text: str, selected: bool, w: ui.Sizing, msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if selected { rgb(LIFTED) } else { ui.Color.clear() })
+        hover_bg: .Some(rgb(if selected { 0x545454 } else { 0x2a2a2a }))
+        pressed_bg: .Some(rgb(0x404040)), radius: 6.0
+        border: .Some(ui.Color.clear()), pressed_border: .Some(rgb(INK)), border_w: 1.5
+    })
+    v.row(key, ui.Box { style, w, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe(if selected { ui.SELECTED } else { 0u8 }, "")
+        v.text("title", text, type_style(mut v, 13.0, if selected { INK } else { MUTED }, selected))
+    }
+}
+
+/// A bar inside a stack, `x` points from its left edge and centred vertically.
+fn mark(mut v: ui.View<Msg>, key: str, x: f32, w: f32, h: f32, style: ui.StyleId) {
+    let at = v.style(ui.Style { pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Center, style: at }) { mut v =>
+        v.col("bar", ui.Box { w: .Fixed(w), h: .Fixed(h), style }) { mut _v => }
+    }
+}
+
+fn set_to(i: u64, value: f32) -> Msg { Msg.Set(i, std.f32.round(value).to_i64()) }
+
+fn slider(mut v: ui.View<Msg>, i: u64, c: Control) {
+    let spec = ui.kit.SliderSpec { min: c.min.to_f32(), max: c.max.to_f32(), step: c.step.to_f32(), width: SLIDER_W, disabled: !c.active }
+    let value = c.value.to_f32()
+    let travel = SLIDER_W - THUMB
+    let x = travel * ui.kit.slider_ratio(value, spec)
+    let base = travel * ui.kit.slider_ratio(c.base.to_f32(), spec)
+    v.stack("range", ui.Box { w: .Fixed(SLIDER_W), h: .Fixed(28.0) }) { mut v =>
+        let owner = if c.active { v.scope_id().child("action") } else { ui.NO_KEY }
+        if c.active {
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero() })
+            v.button_box("action", LABELS[i], .Fill, .Fill, clear, set_to(i, ui.kit.slider_step_by(value, 1, spec)))
+            v.describe(0u8, value_text(i, c))
+            v.on_drag { ev =>
+                if ev.kind is .Cancel { return .None }
+                let next = ui.kit.slider_from_ratio((ev.x - ev.rect.x - THUMB * 0.5) / travel, spec)
+                if next == value { .None } else { .Some(set_to(i, next)) }
+            }
+            v.on_key(.Left, ui.Mods {}, set_to(i, ui.kit.slider_step_by(value, -1, spec)))
+            v.on_key(.Down, ui.Mods {}, set_to(i, ui.kit.slider_step_by(value, -1, spec)))
+            v.on_key(.Right, ui.Mods {}, set_to(i, ui.kit.slider_step_by(value, 1, spec)))
+            v.on_key(.Up, ui.Mods {}, set_to(i, ui.kit.slider_step_by(value, 1, spec)))
+            v.on_key(.PageDown, ui.Mods {}, set_to(i, ui.kit.slider_step_by(value, -10, spec)))
+            v.on_key(.PageUp, ui.Mods {}, set_to(i, ui.kit.slider_step_by(value, 10, spec)))
+            v.on_key(.Home, ui.Mods {}, set_to(i, spec.min))
+            v.on_key(.End, ui.Mods {}, set_to(i, spec.max))
+        }
+        let look = v.style(ui.Style { opacity: if c.active { 1.0 } else { 0.35 } })
+        v.stack("visual", ui.Box { w: .Fill, h: .Fill, style: look }) { mut v =>
+            v.decorative()
+            if i == TEMPERATURE {
+                let hue = v.style(ui.Style { corners: .Capsule, gradient: .Some(ui.Gradient { from: rgb(0x6f9bd8), to: rgb(0xe2a55c) }) })
+                mark(mut v, "track", 0.0, SLIDER_W, 4.0, hue)
+            } else {
+                // Fill runs from the camera's default, so it shows what was changed.
+                let rail = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(TRACK)) })
+                let tick = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x7a7a7a)) })
+                let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(BODY)) })
+                mark(mut v, "track", 0.0, SLIDER_W, 4.0, rail)
+                mark(mut v, "default", base + THUMB * 0.5 - 1.0, 2.0, 10.0, tick)
+                if x != base { mark(mut v, "fill", std.num.min(x, base) + THUMB * 0.5, std.f32.abs(x - base), 4.0, fill) }
+            }
+            let thumb = v.style(ui.Style {
+                corners: .Circle, bg: .Some(rgb(INK)), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.4, focus_for: owner
+            })
+            mark(mut v, "thumb", x, THUMB, THUMB, thumb)
+        }
+    }
+}
+
+fn value_text(i: u64, c: Control) -> str {
+    if !c.active { return "Auto" }
+    if i == 0 { return "${c.value}%" }
+    if i == 1 || i == 2 { return "${c.value * 100 / std.num.max(c.max, 1)}%" }
+    if i == TEMPERATURE { return "${c.value} K" }
+    if i == 10 { return "${c.value / 10}.${c.value % 10} ms" }
+    "${c.value}"
+}
+
+/// A label, its control and, for sliders, the value: one line per setting.
+fn setting(mut v: ui.View<Msg>, key: str, name: str, h: f32, dim: bool, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed(h), gap: 12.0, align: .Center }) { mut v =>
+        v.text_box("name", name, .Fixed(LABEL_W), .Hug, type_style(mut v, 13.0, if dim { MUTED } else { BODY }, false))
+        body(mut v)
+    }
+}
+
+fn range(s: State, mut v: ui.View<Msg>, i: u64) {
+    let c = s.controls[i]
+    if !c.present { return }
+    setting(mut v, NAMES[i], LABELS[i], 34.0, !c.active) { mut v =>
+        slider(mut v, i, c)
+        let right = v.style(ui.Style {
+            color: .Some(rgb(if c.active { INK } else { MUTED })), text_align: .Some(.Right)
+            font: ui.Font.sized(13.0, ui.FACE_USER)
+        })
+        v.text_box("value", value_text(i, c), .Fixed(VALUE_W), .Hug, right)
+    }
+}
+
+fn section(mut v: ui.View<Msg>, key: str, title: str, last: bool, head: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { pad: ui.Insets { left: PAD, top: 12.0, right: PAD, bottom: 12.0 } })
+    v.col(key, ui.Box { style }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+            v.text("title", title, type_style(mut v, 14.0, INK, true))
+            v.space()
+            head(mut v)
+        }
+        body(mut v)
+    }
+    if !last {
+        let line = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+        v.col("${key}_line", ui.Box { h: .Fixed(1.0), style: line }) { mut _v => }
+    }
+}
+
+fn auto_switch(s: State, mut v: ui.View<Msg>, i: u64, auto: i64, manual: i64) {
+    let c = s.controls[i]
+    if !c.present { return }
+    segments(mut v, NAMES[i], .Hug) { mut v =>
+        segment(mut v, "auto", "Auto", c.value == auto, .Fixed(64.0), .Set(i, auto))
+        segment(mut v, "manual", "Manual", c.value != auto, .Fixed(72.0), .Set(i, manual))
+    }
+}
+
+/// Shown only while a control in `from..to` is off the camera's default.
+fn reset(s: State, mut v: ui.View<Msg>, from: u64, to: u64, msg: Msg) {
+    let moved = false
+    for i in from..to { if s.controls[i].value != s.controls[i].base { moved = true } }
+    if !moved { return }
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(RAISED)), hover_bg: .Some(rgb(0x404040)), pressed_bg: .Some(rgb(0x2c2c2c))
+        border: .Some(rgb(RAISED)), pressed_border: .Some(rgb(INK)), border_w: 1.5
+        radius: 7.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 }
+    })
+    v.row("reset", ui.Box { style, w: .Hug, h: .Fixed(28.0), align: .Center }) { mut v =>
+        v.on_click(msg)
+        v.text("title", "Reset", type_style(mut v, 13.0, INK, true))
+    }
+}
+
+fn inspector(s: State, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(rgb(PANEL)) })
+    v.scroll("inspector", ui.Box { w: .Fixed(INSPECTOR), h: .Fill, style }) { mut v =>
+        section(mut v, "framing", "Framing", false, { mut v => reset(s, mut v, 0, 3, .ResetFraming) }) { mut v =>
+            for i in 0u64..3u64 { range(s, mut v, i) }
+        }
+        section(mut v, "image", "Image", false, { mut v => reset(s, mut v, 3, 7, .ResetImage) }) { mut v =>
+            for i in 3u64..7u64 { range(s, mut v, i) }
+        }
+        section(mut v, "exposure", "Exposure", false, { mut v => auto_switch(s, mut v, 9, 3, 1) }) { mut v =>
+            range(s, mut v, 10)
+            range(s, mut v, 11)
+            if s.controls[12].present {
+                setting(mut v, "backlight", LABELS[12], 40.0, false) { mut v =>
+                    segments(mut v, "choice", .Fill) { mut v =>
+                        segment(mut v, "off", "Off", s.controls[12].value == 0, .Fill, .Set(12, 0))
+                        segment(mut v, "on", "On", s.controls[12].value == 1, .Fill, .Set(12, 1))
+                    }
+                }
+            }
+            if s.controls[13].present {
+                setting(mut v, "flicker", LABELS[13], 40.0, false) { mut v =>
+                    segments(mut v, "choice", .Fill) { mut v =>
+                        segment(mut v, "off", "Off", s.controls[13].value == 0, .Fill, .Set(13, 0))
+                        segment(mut v, "50", "50 Hz", s.controls[13].value == 1, .Fill, .Set(13, 1))
+                        segment(mut v, "60", "60 Hz", s.controls[13].value == 2, .Fill, .Set(13, 2))
+                    }
+                }
+            }
+        }
+        section(mut v, "white", "White balance", true, { mut v => auto_switch(s, mut v, 7, 1, 0) }) { mut v =>
+            range(s, mut v, TEMPERATURE)
+        }
+    }
+}
+
+fn live_badge(mut v: ui.View<Msg>) {
+    let at = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+    let badge = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), corners: .Capsule
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0 }
+    })
+    let dot = v.style(ui.Style { bg: .Some(rgb(TALLY)), corners: .Circle })
+    v.col("badge_at", ui.Box { style: at }) { mut v =>
+        v.row("badge", ui.Box { style: badge, w: .Hug, h: .Fixed(26.0), gap: 7.0, align: .Center }) { mut v =>
+            v.col("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot }) { mut _v => }
+            v.text("live", "Live", type_style(mut v, 12.0, INK, true))
+        }
+    }
+}
+
+/// Errors lie over the picture, so they never move the controls under the pointer.
+fn notice(mut v: ui.View<Msg>, text: str) {
+    let at = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+    let plate = v.style(ui.Style { bg: .Some(rgb(0x3a1512)), radius: 8.0, pad: ui.Insets.all(12.0) })
+    v.col("notice_at", ui.Box { h: .Fill, justify: .End, style: at }) { mut v =>
+        v.col("notice", ui.Box { style: plate }) { mut v =>
+            v.text("text", text, type_style(mut v, 13.0, 0xffd9d5, false))
+        }
+    }
+}
+
+/// What an empty screen says, with the one action that changes it.
+fn placeholder(mut v: ui.View<Msg>, title: str, hint: str, act: Option<(Glyph, str, Msg)>) {
+    v.col("placeholder", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        v.text("status", title, type_style(mut v, 17.0, INK, true))
+        if !hint.is_empty() {
+            let centred = v.style(ui.Style { color: .Some(rgb(MUTED)), font: ui.Font.sized(13.0, ui.FACE_USER), text_align: .Some(.Center) })
+            v.col("hint_at", ui.Box { w: .Hug, max_w: 460.0 }) { mut v => v.text("hint", hint, centred) }
+        }
+        if act is .Some((icon, text, msg)) {
+            let above = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } })
+            v.row("act", ui.Box { w: .Hug, style: above }) { mut v => action(mut v, "go", icon, text, .Primary, msg) }
+        }
+    }
+}
+
+fn monitor(s: State, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let screen = v.style(ui.Style { bg: .Some(rgb(0x0b0b0b)), radius: 10.0, clip_children: true })
+    let shown_w = std.num.min(width, height * 16.0 / 9.0)
+    v.stack("monitor", ui.Box { h: .Fixed(height), style: screen }) { mut v =>
+        if s.preview && !s.image.is_none() {
+            v.col("picture", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.image("frame", ui.Size { w: shown_w, h: shown_w * 9.0 / 16.0 }, s.image)
+            }
+            live_badge(mut v)
+        } else if s.choices.is_empty() {
+            placeholder(mut v, "Camera not available", s.error, .Some((.Refresh, "Try again", .Refresh)))
+        } else if s.preview {
+            placeholder(mut v, "Starting the camera…", "", .None)
+        } else {
+            placeholder(mut v, "Preview is off", "Check your framing and light before a call.", .Some((.Play, "Start preview", .Preview)))
+        }
+        if !s.error.is_empty() && !s.choices.is_empty() { notice(mut v, s.error) }
+    }
+}
+
+fn mode_label(size: str) -> str {
+    if size == "3840x2160" { return "4K" }
+    let pair = size.split("x")
+    if pair.len() == 2 { return "${pair[1]}p" }
+    size.clone()
+}
+
+fn output(s: State, mut v: ui.View<Msg>) {
+    v.col("output", ui.Box { gap: 8.0 }) { mut v =>
+        setting(mut v, "size", "Resolution", 34.0, false) { mut v =>
+            segments(mut v, "choice", .Fill) { mut v =>
+                for i in 0..s.choices.len() {
+                    let m = s.choices[i]
+                    if i > 0 && s.choices[i - 1].size == m.size { continue }
+                    let target = i
+                    for j in 0..s.choices.len() {
+                        if s.choices[j].size == m.size && s.choices[j].fps == s.fps { target = j }
+                    }
+                    segment(mut v, m.size, mode_label(m.size), m.size == s.size, .Fill, .Mode(target))
+                }
+            }
+        }
+        setting(mut v, "rate", "Frame rate", 34.0, false) { mut v =>
+            segments(mut v, "choice", .Hug) { mut v =>
+                for i in 0..s.choices.len() {
+                    let m = s.choices[i]
+                    if m.size == s.size { segment(mut v, m.fps, "${m.fps} fps", m.fps == s.fps, .Fixed(84.0), .Mode(i)) }
+                }
+            }
+        }
+        v.text("hint", "Choose VirtualCam in your meeting app. Resolution changes apply after the call.", type_style(mut v, 13.0, MUTED, false))
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(STAGE)) })
+    if s.choices.is_empty() {
+        let around = v.style(ui.Style { bg: .Some(rgb(STAGE)), pad: ui.Insets.all(PAD) })
+        let screen_w = v.width() - PAD * 2.0
+        let screen_h = v.height() - PAD * 2.0
+        v.col("missing", ui.Box { h: .Fill, style: around }) { mut v => monitor(s, mut v, screen_w, screen_h) }
+        return
+    }
+    let width = std.num.max(320.0, v.width() - INSPECTOR - PAD * 2.0)
+    // The rest of the column: padding, the button bar, output rows, the hint and their gaps.
+    let height = std.num.min(width * 9.0 / 16.0, std.num.max(200.0, v.height() - 218.0))
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        let stage = v.style(ui.Style { pad: ui.Insets.all(PAD) })
+        v.col("stage", ui.Box { h: .Fill, gap: 16.0, style: stage }) { mut v =>
+            monitor(s, mut v, width, height)
+            v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                action(mut v, "mirror", .Mirror, "Mirror", if s.mirror { .On } else { .Plain }, .Mirror(!s.mirror))
+                action(mut v, "refresh", .Refresh, "Refresh", .Plain, .Refresh)
+                v.space()
+                if s.preview { action(mut v, "preview", .Stop, "Stop preview", .Plain, .Preview) }
+            }
+            output(s, mut v)
+        }
+        inspector(s, mut v)
+    }
+}
